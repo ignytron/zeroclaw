@@ -2376,8 +2376,37 @@ mod inbound {
             );
             anyhow::Error::msg(format!("read {}: {e}", path.display()))
         })?;
-        let manager = TranscriptionManager::new(config)?;
+        let manager = build_transcription_manager(config)?;
         manager.transcribe(&bytes, file_name).await
+    }
+
+    /// Build the channel-internal `TranscriptionManager`, binding the resolved
+    /// STT backend alias when exactly one provider is registered.
+    ///
+    /// Matrix builds its own manager from the channel's `TranscriptionConfig`
+    /// and never traverses the orchestrator's MediaPipeline/attachment path, so
+    /// nothing else ever sets the agent alias -- leaving it empty makes
+    /// `transcribe` bail unconditionally with "Agent has no
+    /// transcription_provider configured", which `attach_media` swallows into a
+    /// WARN, silently delivering voice notes untranscribed. Bind to the sole
+    /// registered provider when exactly one is configured so the
+    /// single-provider case dispatches without an agent context;
+    /// multi-provider setups keep the alias empty and still require explicit
+    /// `agent.<alias>.transcription_provider` routing through the orchestrator
+    /// (mirrors `telegram.rs` / `wati.rs` / `lark.rs` / `mattermost.rs`).
+    pub(super) fn build_transcription_manager(
+        config: &TranscriptionConfig,
+    ) -> anyhow::Result<TranscriptionManager> {
+        let manager = TranscriptionManager::new(config)?;
+        let names = manager.available_providers();
+        let sole_provider = match names.as_slice() {
+            [only] => Some((*only).to_string()),
+            _ => None,
+        };
+        Ok(match sole_provider {
+            Some(alias) => manager.with_agent_transcription_provider(alias),
+            None => manager,
+        })
     }
 }
 
@@ -4059,6 +4088,85 @@ fn streaming_key(recipient: &str, message_id: &str) -> Result<streaming::DraftKe
 // ─── tests ─────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
+    mod transcription_provider_resolution {
+        use super::super::inbound::build_transcription_manager;
+        use zeroclaw_config::schema::TranscriptionConfig;
+
+        fn local_whisper_config(url: &str) -> zeroclaw_config::schema::LocalWhisperConfig {
+            zeroclaw_config::schema::LocalWhisperConfig {
+                url: url.to_string(),
+                bearer_token: Some("test-token".to_string()),
+                max_audio_bytes: 10 * 1024 * 1024,
+                timeout_secs: 30,
+            }
+        }
+
+        #[tokio::test]
+        async fn binds_alias_when_exactly_one_provider_is_configured() {
+            // SAFETY: test-only, single-threaded test runner.
+            unsafe { std::env::remove_var("GROQ_API_KEY") };
+
+            let config = TranscriptionConfig {
+                enabled: true,
+                local_whisper: Some(local_whisper_config("http://127.0.0.1:9999/v1/transcribe")),
+                ..TranscriptionConfig::default()
+            };
+
+            let manager = build_transcription_manager(&config).unwrap();
+            assert_eq!(
+                manager.available_providers(),
+                vec!["local_whisper"],
+                "fixture must register exactly one provider"
+            );
+
+            // The alias field is private to `transcription`, so observe the
+            // behaviour it gates: with the sole provider bound, `transcribe`
+            // must dispatch to it rather than bailing on an empty alias.
+            // A dispatched call fails on the unreachable URL instead.
+            let err = manager
+                .transcribe(b"not-real-audio", "voice.ogg")
+                .await
+                .expect_err("no server is listening, so the dispatched call must fail");
+            assert!(
+                !err.to_string()
+                    .contains("Agent has no transcription_provider configured"),
+                "expected dispatch to the sole provider, got the empty-alias bail: {err}"
+            );
+        }
+
+        #[tokio::test]
+        async fn leaves_alias_unbound_when_multiple_providers_are_configured() {
+            // SAFETY: test-only, single-threaded test runner.
+            unsafe { std::env::remove_var("GROQ_API_KEY") };
+
+            let config = TranscriptionConfig {
+                enabled: true,
+                api_key: Some("test-groq-key".to_string()),
+                local_whisper: Some(local_whisper_config("http://127.0.0.1:9999/v1/transcribe")),
+                ..TranscriptionConfig::default()
+            };
+
+            let manager = build_transcription_manager(&config).unwrap();
+            assert!(
+                manager.available_providers().len() > 1,
+                "fixture must register more than one provider, got {:?}",
+                manager.available_providers()
+            );
+
+            // Ambiguous: explicit `agent.<alias>.transcription_provider`
+            // routing stays required, so the empty-alias bail must still fire.
+            let err = manager
+                .transcribe(b"not-real-audio", "voice.ogg")
+                .await
+                .expect_err("an unbound alias must fail");
+            assert!(
+                err.to_string()
+                    .contains("Agent has no transcription_provider configured"),
+                "expected the empty-alias bail, got: {err}"
+            );
+        }
+    }
+
     mod markers {
         use super::super::markers::{MarkerKind, parse};
 

@@ -4198,6 +4198,15 @@ async fn main() -> Result<()> {
             let canvas_store_for_gateway = canvas_store.clone();
             let canvas_store_for_channels = canvas_store.clone();
 
+            // Shared E2EE-recovery seam between the two independent subsystems:
+            // the channel orchestrator installs the live Matrix client's
+            // recoverer into this slot, and the gateway's operator-only
+            // `POST /admin/recover` reads it to drive a 4S restore. Threaded to
+            // both exactly like `canvas_store` above.
+            let recovery_handle = zeroclaw_runtime::recovery::RecoveryHandle::new();
+            let recovery_handle_for_gateway = recovery_handle.clone();
+            let recovery_handle_for_channels = recovery_handle.clone();
+
             // Reload loop. `daemon::run` returns DaemonExit::Shutdown on
             // SIGINT/SIGTERM (loop ends) or DaemonExit::Reload on SIGUSR1
             // (loop re-reads config from disk and re-runs). The PID stays
@@ -4215,6 +4224,8 @@ async fn main() -> Result<()> {
                 // first iteration; reload would otherwise see a moved value.
                 let canvas_store_for_gateway = canvas_store_for_gateway.clone();
                 let canvas_store_for_channels = canvas_store_for_channels.clone();
+                let recovery_handle_for_gateway = recovery_handle_for_gateway.clone();
+                let recovery_handle_for_channels = recovery_handle_for_channels.clone();
                 let mut registry = daemon::DaemonRegistry::new();
 
                 // SOP loading is gated on `[sop] sops_dir`: unset disables all
@@ -4248,10 +4259,12 @@ async fn main() -> Result<()> {
                 registry.register_gateway(Box::new({
                     let sop_e = sop_engine.clone();
                     let sop_a = sop_audit.clone();
+                    let recovery = recovery_handle_for_gateway.clone();
                     move |host, port, config, tx, reload_controls, tui_registry| {
                         let canvas_store = canvas_store_for_gateway.clone();
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
+                        let recovery = recovery.clone();
                         Box::pin(async move {
                             Box::pin(zeroclaw_gateway::run_gateway(
                                 &host,
@@ -4263,6 +4276,7 @@ async fn main() -> Result<()> {
                                 Some(canvas_store),
                                 sop_engine,
                                 sop_audit,
+                                Some(recovery),
                             ))
                             .await
                         })
@@ -4272,10 +4286,12 @@ async fn main() -> Result<()> {
                 registry.register_channels(Box::new({
                     let sop_e = sop_engine.clone();
                     let sop_a = sop_audit.clone();
+                    let recovery = recovery_handle_for_channels.clone();
                     move |config, cancel| {
                         let canvas_store = canvas_store_for_channels.clone();
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
+                        let recovery = recovery.clone();
                         Box::pin(async move {
                             Box::pin(zeroclaw_channels::orchestrator::start_channels(
                                 config,
@@ -4283,6 +4299,7 @@ async fn main() -> Result<()> {
                                 cancel,
                                 sop_engine,
                                 sop_audit,
+                                Some(recovery),
                             ))
                             .await
                         })
@@ -5002,8 +5019,10 @@ async fn main() -> Result<()> {
                     sop_audit.as_ref(),
                     config.sop.maintenance_interval_secs,
                 );
+                // Standalone `zeroclaw channels` has no gateway, so no recovery
+                // endpoint to serve — pass no recovery handle.
                 let result = Box::pin(channels::start_channels(
-                    config, None, cancel, sop_engine, sop_audit,
+                    config, None, cancel, sop_engine, sop_audit, None,
                 ))
                 .await;
                 if let Some(handle) = sop_maintenance {
@@ -7872,8 +7891,11 @@ async fn run_gateway_if_enabled(
     // /admin/reload returns 503 with a clear "no supervisor; restart
     // manually" message, None for tui_registry (no TUI socket), and None
     // for canvas_store so the gateway falls back to its own default.
+    // Standalone gateway (`zeroclaw gateway start`) has no channels subsystem,
+    // so no live Matrix client and no recovery handle. `/admin/recover` returns
+    // 503 in this mode.
     let result = Box::pin(gateway::run_gateway(
-        host, port, config, tx, None, None, None, None, None,
+        host, port, config, tx, None, None, None, None, None, None,
     ))
     .await;
     match result {

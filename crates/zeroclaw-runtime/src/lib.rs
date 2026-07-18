@@ -31,6 +31,7 @@ pub mod platform;
 pub mod process_stats;
 pub mod quickstart;
 pub mod rag;
+pub mod recovery;
 pub mod routines;
 pub mod rpc;
 pub mod security;

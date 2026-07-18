@@ -3608,6 +3608,86 @@ impl MatrixChannel {
             }
         }
     }
+
+    /// Operator-driven E2EE recovery restore against the *live* client.
+    ///
+    /// Ensures the client is built/logged in, opens 4S from the supplied
+    /// passphrase (base58 recovery key or passphrase — the SDK accepts either),
+    /// imports the cross-signing private keys, self-signs this device (clearing
+    /// the ❓ unverified-session state so new messages decrypt), and repairs the
+    /// key backup if inconsistent — all WITHOUT rotating the recovery key.
+    ///
+    /// The default `BackupDownloadStrategy` is `Manual` and this fork builds its
+    /// client with no override, so `recover_and_fix_backup` imports zero
+    /// historical room keys. To also decrypt HISTORICAL messages we then
+    /// best-effort download the megolm keys for every joined room (log + continue
+    /// on per-room failure — a single room's failure must not fail the restore).
+    ///
+    /// The passphrase is borrowed, never stored, and never logged; only its
+    /// whitespace-stripped length is ever emitted, mirroring [`run_recovery`].
+    async fn recover_live(&self, passphrase: &str) -> Result<()> {
+        let client = self
+            .ensure_client()
+            .await
+            .context("build/login matrix client for recovery")?;
+
+        let stripped_len = passphrase.chars().filter(|c| !c.is_whitespace()).count();
+        diagnose_secret_storage(client, stripped_len).await;
+
+        client
+            .encryption()
+            .recovery()
+            .recover_and_fix_backup(passphrase)
+            .await
+            .context("recover_and_fix_backup")?;
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            "matrix: operator recovery restore completed (cross-signing imported, device self-signed, backup repaired if inconsistent)"
+        );
+
+        // Import historical room keys per joined room. Best-effort: a per-room
+        // failure is logged and skipped so one bad room cannot fail the whole
+        // restore — new-message decryption already works at this point.
+        let backups = client.encryption().backups();
+        let rooms = client.joined_rooms();
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        for room in rooms {
+            match backups.download_room_keys_for_room(room.room_id()).await {
+                Ok(()) => ok += 1,
+                Err(e) => {
+                    failed += 1;
+                    ::zeroclaw_log::record!(
+                        DEBUG,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "room_id": room.room_id().to_string(),
+                                "error": format!("{}", e),
+                            })),
+                        "matrix: historical room-key download failed for room; continuing"
+                    );
+                }
+            }
+        }
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"rooms_ok": ok, "rooms_failed": failed})),
+            "matrix: historical room-key download pass complete"
+        );
+
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ::zeroclaw_runtime::recovery::AgentRecoverer for MatrixChannel {
+    async fn recover(&self, passphrase: &str) -> anyhow::Result<()> {
+        self.recover_live(passphrase).await
+    }
 }
 
 impl ::zeroclaw_api::attribution::Attributable for MatrixChannel {

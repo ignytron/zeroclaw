@@ -577,6 +577,63 @@ pub struct AppState {
     pub sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     /// Shared SOP audit logger from the daemon (for WS agent sessions).
     pub sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    /// Operator E2EE-recovery seam. The channel orchestrator installs the live
+    /// Matrix client's recoverer here; the operator-only `POST /admin/recover`
+    /// endpoint drives a 4S restore through it. `None` when the gateway runs
+    /// standalone (no channels) — the route then reports recovery unavailable.
+    pub recovery: Option<zeroclaw_runtime::recovery::RecoveryHandle>,
+}
+
+/// Per-connection client-certificate context stamped onto every request by the
+/// mTLS accept loop.
+///
+/// `presented == true` means the TLS handshake completed with a client
+/// certificate that passed the configured WebPKI (+ optional pinning)
+/// verification. Absent extension (plain-TCP connections, or a TLS connection
+/// with no client cert) is treated as `not presented` — fail-closed.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientCertContext {
+    /// Whether a verified client certificate was presented on this connection.
+    pub presented: bool,
+}
+
+/// Extractor that succeeds only when the request arrived over an mTLS
+/// connection that presented a verified client certificate.
+///
+/// Used by `POST /admin/recover` to require operator mTLS *in addition to* the
+/// ordinary admin auth. Rejects with `403 Forbidden` when the
+/// [`ClientCertContext`] extension is absent (non-mTLS listener / plain TCP) or
+/// present-but-not-presented (mTLS listener, no client cert). A bearer/pairing
+/// request that never presented a client cert therefore cannot reach the
+/// handler body.
+pub struct RequireClientCert;
+
+impl<S> axum::extract::FromRequestParts<S> for RequireClientCert
+where
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, Json<serde_json::Value>);
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let presented = parts
+            .extensions
+            .get::<ClientCertContext>()
+            .is_some_and(|c| c.presented);
+        if presented {
+            Ok(RequireClientCert)
+        } else {
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "success": false,
+                    "message": "operator client certificate required (mTLS)",
+                })),
+            ))
+        }
+    }
 }
 
 /// Run the HTTP gateway using axum with proper HTTP/1.1 compliance.
@@ -597,6 +654,9 @@ pub async fn run_gateway(
     // Shared SOP engine from the daemon. `None` when standalone — sessions build their own.
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    // Operator E2EE-recovery seam shared with the channel orchestrator. `None`
+    // when standalone (no channels) — `/admin/recover` then returns 503.
+    recovery: Option<zeroclaw_runtime::recovery::RecoveryHandle>,
 ) -> Result<()> {
     // ── Security: warn on public bind without tunnel or explicit opt-in ──
     if is_public_bind(host)
@@ -1649,6 +1709,7 @@ pub async fn run_gateway(
         tui_registry,
         sop_engine,
         sop_audit,
+        recovery,
         #[cfg(feature = "webauthn")]
         webauthn: if config.security.webauthn.enabled {
             let secret_store = Arc::new(zeroclaw_runtime::security::SecretStore::new(
@@ -1685,6 +1746,7 @@ pub async fn run_gateway(
         .route("/admin/sop/deny", post(api_sop::handle_sop_deny))
         .route("/admin/paircode", get(handle_admin_paircode))
         .route("/admin/paircode/new", post(handle_admin_paircode_new))
+        .route("/admin/recover", post(handle_admin_recover))
         // ── Existing routes ──
         .route("/health", get(handle_health))
         .route("/metrics", get(handle_metrics))
@@ -2115,9 +2177,24 @@ pub async fn run_gateway(
                                 return;
                             }
                         };
+                        // Capture whether this connection presented a verified
+                        // client certificate. The handshake has already run the
+                        // WebPKI (+ optional pinning) verifier, so a non-empty
+                        // peer-cert chain here means the cert was CA-verified.
+                        // Stamped onto every request from this connection as a
+                        // `ClientCertContext` extension so the operator-only
+                        // `/admin/recover` handler can require mTLS on top of
+                        // the ordinary admin auth. Fail-closed: absent ⇒ 403.
+                        let (_, conn) = tls_stream.get_ref();
+                        let client_cert = ClientCertContext {
+                            presented: conn
+                                .peer_certificates()
+                                .is_some_and(|c| !c.is_empty()),
+                        };
                         let io = hyper_util::rt::TokioIo::new(tls_stream);
-                        let hyper_svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let hyper_svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                             let mut svc = svc.clone();
+                            req.extensions_mut().insert(client_cert);
                             async move {
                                 tower::Service::call(&mut svc, req).await
                             }
@@ -4188,6 +4265,117 @@ async fn handle_admin_reload(
     ))
 }
 
+/// Request body for `POST /admin/recover`.
+///
+/// Carries the operator's 4S recovery passphrase (or base58 recovery key). The
+/// value is sensitive key material: never logged, never echoed, redacted from
+/// every error path.
+#[derive(serde::Deserialize)]
+struct AdminRecoverRequest {
+    passphrase: String,
+}
+
+/// POST /admin/recover — operator-driven E2EE recovery restore.
+///
+/// Runs the matrix-sdk 4S recovery restore against the agent's LIVE Matrix
+/// client so the agent can decrypt again (stops reacting ❓). This imports the
+/// cross-signing keys, self-signs the agent's device, repairs the key backup if
+/// inconsistent (without rotating the recovery key), then best-effort downloads
+/// historical room keys per joined room.
+///
+/// # Authorization — operator mTLS ONLY
+///
+/// Unlike other `/admin/*` routes (bearer/pairing), this route additionally
+/// requires a verified operator client certificate: the [`RequireClientCert`]
+/// extractor rejects with `403` when the connection presented no verified
+/// client cert (plain bearer request, or a TLS connection without a client
+/// cert). Only a connection that completed the mTLS handshake against the
+/// configured CA reaches the recovery logic.
+///
+/// # Responses
+///
+/// - `200` — recovery restore succeeded.
+/// - `403` — no verified client certificate (extractor rejection).
+/// - `422` — malformed JSON body (axum `Json` rejection).
+/// - `503` — no recovery handle wired (standalone gateway, no channels) or the
+///   Matrix client is not live yet.
+/// - `500` — the recovery restore itself failed.
+///
+/// The passphrase is never logged; error responses carry only a generic message.
+async fn handle_admin_recover(
+    State(state): State<AppState>,
+    _cert: RequireClientCert,
+    Json(req): Json<AdminRecoverRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let Some(handle) = state.recovery.as_ref() else {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "admin recover requested but no recovery handle is wired (standalone gateway)"
+        );
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "success": false,
+                "message": "recovery unavailable — no channels subsystem is running",
+            })),
+        ));
+    };
+
+    let Some(recoverer) = handle.get() else {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "admin recover requested but the agent client is not live yet"
+        );
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "success": false,
+                "message": "recovery unavailable — agent Matrix client is not live yet",
+            })),
+        ));
+    };
+
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+        "operator E2EE recovery restore requested via mTLS /admin/recover"
+    );
+
+    // NOTE: `req.passphrase` is sensitive — never log it, never include it in
+    // the error response.
+    match recoverer.recover(&req.passphrase).await {
+        Ok(()) => {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "operator E2EE recovery restore completed"
+            );
+            Ok((StatusCode::OK, Json(serde_json::json!({"status": "ok"}))))
+        }
+        Err(e) => {
+            // Log the error chain (never the passphrase) for diagnosis.
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": format!("{e:#}")})),
+                "operator E2EE recovery restore failed"
+            );
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "success": false,
+                    "message": "recovery restore failed",
+                })),
+            ))
+        }
+    }
+}
+
 /// GET /admin/paircode — fetch current pairing code (localhost only)
 async fn handle_admin_paircode(
     State(state): State<AppState>,
@@ -4740,6 +4928,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         }
@@ -5146,7 +5335,7 @@ mod tests {
         // the spawn: a still-running task at the deadline means boot
         // got far enough to start serving.
         let handle = zeroclaw_spawn::spawn!(async move {
-            run_gateway("127.0.0.1", 0, config, None, None, None, None, None, None).await
+            run_gateway("127.0.0.1", 0, config, None, None, None, None, None, None, None).await
         });
 
         match tokio::time::timeout(
@@ -5210,7 +5399,7 @@ mod tests {
         config.agents.insert("fake123".to_string(), agent);
 
         let handle = zeroclaw_spawn::spawn!(async move {
-            run_gateway("127.0.0.1", 0, config, None, None, None, None, None, None).await
+            run_gateway("127.0.0.1", 0, config, None, None, None, None, None, None, None).await
         });
 
         match tokio::time::timeout(
@@ -5251,7 +5440,7 @@ mod tests {
         );
 
         let handle = zeroclaw_spawn::spawn!(async move {
-            run_gateway("127.0.0.1", 0, config, None, None, None, None, None, None).await
+            run_gateway("127.0.0.1", 0, config, None, None, None, None, None, None, None).await
         });
 
         match tokio::time::timeout(
@@ -5306,6 +5495,7 @@ mod tests {
                 config,
                 None,
                 Some(reload_controls),
+                None,
                 None,
                 None,
                 None,
@@ -5399,6 +5589,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -5486,6 +5677,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6080,6 +6272,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6185,6 +6378,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6305,6 +6499,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6406,6 +6601,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6525,6 +6721,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6610,6 +6807,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6700,6 +6898,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6797,6 +6996,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -6890,6 +7090,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -7033,6 +7234,7 @@ mod tests {
             cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -7870,6 +8072,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         }
@@ -7956,6 +8159,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         };
@@ -8116,6 +8320,7 @@ mod tests {
             tui_registry: None,
             sop_engine: None,
             sop_audit: None,
+            recovery: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
         }

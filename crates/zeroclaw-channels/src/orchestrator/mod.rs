@@ -8532,10 +8532,26 @@ fn collect_configured_channels(
                     .with_transcription(config.transcription.clone())
                     .with_workspace_dir(config.channel_workspace_dir(&format!("matrix.{alias}")))
                     .with_ack_reactions(ack);
+                let channel_arc = Arc::new(channel);
+                // Register this Matrix channel as the agent's recoverer so the
+                // gateway's operator-only `POST /admin/recover` can drive an
+                // E2EE restore on its live client. First enabled Matrix channel
+                // wins (`RecoveryHandle::set` is write-once); a reload cannot
+                // clobber a live handle.
+                if let Some(handle) = recovery_handle.as_ref() {
+                    if handle.set(channel_arc.clone()) {
+                        ::zeroclaw_log::record!(
+                            INFO,
+                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"alias": alias})),
+                            "matrix: registered channel as agent E2EE recoverer for /admin/recover"
+                        );
+                    }
+                }
                 channels.push(ConfiguredChannel {
                     display_name: "Matrix",
                     alias: Some(alias.clone()),
-                    channel: crate::paced_channel::PacedChannel::wrap(Arc::new(channel), mx),
+                    channel: crate::paced_channel::PacedChannel::wrap(channel_arc, mx),
                 });
             }
             Err(e) => {
@@ -9953,6 +9969,11 @@ pub async fn start_channels(
     cancel: tokio_util::sync::CancellationToken,
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    // Shared slot the operator's `POST /admin/recover` handler reads to drive an
+    // E2EE recovery restore on the live Matrix client. Written here (first
+    // enabled Matrix channel wins) once the channel is constructed. `None` when
+    // the caller does not wire recovery (e.g. `zeroclaw channels` standalone).
+    recovery_handle: Option<zeroclaw_runtime::recovery::RecoveryHandle>,
 ) -> Result<()> {
     // Wrap into the canonical shared handle so channels and persistence
     // paths share one source of truth. The local `config` shadowing

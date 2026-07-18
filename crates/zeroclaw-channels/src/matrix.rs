@@ -1368,7 +1368,7 @@ mod client {
         }
     }
 
-    async fn diagnose_secret_storage(client: &Client, input_len: usize) {
+    pub(super) async fn diagnose_secret_storage(client: &Client, input_len: usize) {
         use matrix_sdk::ruma::events::secret_storage::{
             default_key::SecretStorageDefaultKeyEventContent, key::SecretStorageKeyEventContent,
         };
@@ -3661,7 +3661,7 @@ impl MatrixChannel {
             .context("build/login matrix client for recovery")?;
 
         let stripped_len = passphrase.chars().filter(|c| !c.is_whitespace()).count();
-        diagnose_secret_storage(client, stripped_len).await;
+        client::diagnose_secret_storage(client, stripped_len).await;
 
         client
             .encryption()

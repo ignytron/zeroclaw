@@ -1227,6 +1227,12 @@ mod client {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 "matrix: recovery already enabled, skipping recover()"
             );
+            // An already-Enabled recoverer means cross-signing + room keys are
+            // already imported: report the recovery component healthy so an
+            // operator polling /health can gate a recovery-request pod-roll on a
+            // real success signal (a no-op reboot converges to ok), not merely on
+            // pod-Ready. See mission-control ADR-CREDENTIAL-CHECKSUM-POD-ROLLOUT.
+            ::zeroclaw_runtime::health::mark_component_ok("recovery");
             return;
         }
 
@@ -1234,18 +1240,31 @@ mod client {
         diagnose_secret_storage(client, stripped_len).await;
 
         match recovery.recover_and_fix_backup(key).await {
-            Ok(()) => ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                "matrix: E2EE recovery completed (cross-signing + room keys imported; key backup repaired if inconsistent)"
-            ),
-            Err(e) => ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"e": e.to_string()})),
-                "matrix: E2EE recovery failed: ; full error chain = . If the input length above is unexpected (base58 keys are typically ~58 chars, passphrases vary), the wrong value may be in channels.matrix.recovery-key."
-            ),
+            Ok(()) => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    "matrix: E2EE recovery completed (cross-signing + room keys imported; key backup repaired if inconsistent)"
+                );
+                // Machine-observable success signal for the operator's recovery
+                // health gate (the log line alone is not pollable).
+                ::zeroclaw_runtime::health::mark_component_ok("recovery");
+            }
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"e": e.to_string()})),
+                    "matrix: E2EE recovery failed: ; full error chain = . If the input length above is unexpected (base58 keys are typically ~58 chars, passphrases vary), the wrong value may be in channels.matrix.recovery-key."
+                );
+                // Recovery is best-effort at boot (non-fatal: the agent still
+                // reaches pod-Ready). Surface the failure on the recovery health
+                // component so the operator's pod-roll gate fails closed instead
+                // of reading a bad-passphrase boot as success. Never include the
+                // key; the SDK error carries no secret material.
+                ::zeroclaw_runtime::health::mark_component_error("recovery", e.to_string());
+            }
         }
     }
 

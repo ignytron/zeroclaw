@@ -3352,8 +3352,11 @@ async fn main() -> Result<()> {
             level.as_directive()
         )
     });
-    let default_filter =
-        format!("{default_floor},matrix_sdk=warn,matrix_sdk_base=warn,matrix_sdk_crypto=warn");
+    // Debug build: surface all ZeroClaw DEBUG events by default so the voice
+    // transcription path is observable without setting RUST_LOG.
+    let default_filter = format!(
+        "{default_floor},zeroclaw_log_event=debug,matrix_sdk=warn,matrix_sdk_base=warn,matrix_sdk_crypto=warn"
+    );
 
     zeroclaw_log::install_global_subscriber(
         recording_filter.as_deref(),

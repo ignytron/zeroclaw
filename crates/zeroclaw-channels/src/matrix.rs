@@ -1935,11 +1935,40 @@ mod inbound {
                         info.mime.as_deref(),
                         &info.kind,
                     );
+                    ::zeroclaw_log::record!(
+                        DEBUG,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({
+                                "file_name": info.file_name,
+                                "transcribe_name": transcribe_name,
+                                "mime": info.mime,
+                                "path": path.display().to_string(),
+                            })),
+                        "matrix: voice transcription dispatch"
+                    );
                     match transcribe_from_disk(t, &path, &transcribe_name).await {
                         Ok(text) if !text.trim().is_empty() => {
+                            ::zeroclaw_log::record!(
+                                DEBUG,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_attrs(::serde_json::json!({
+                                    "transcript_chars": text.chars().count(),
+                                })),
+                                "matrix: voice transcript inserted"
+                            );
                             content = format!("[voice transcript]: {text}\n\n{content}");
                         }
-                        Ok(_) => {}
+                        Ok(_) => ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            ),
+                            "matrix: voice transcript empty, insertion skipped"
+                        ),
                         Err(e) => ::zeroclaw_log::record!(
                             WARN,
                             ::zeroclaw_log::Event::new(
@@ -2258,6 +2287,16 @@ mod inbound {
             [only] => Some((*only).to_string()),
             _ => None,
         };
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "providers": names,
+                    "bound_alias": sole_provider,
+                })
+            ),
+            "matrix: transcription manager built"
+        );
         Ok(match sole_provider {
             Some(alias) => manager.with_agent_transcription_provider(alias),
             None => manager,

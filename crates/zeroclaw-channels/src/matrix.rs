@@ -2283,7 +2283,8 @@ mod inbound {
         config: &TranscriptionConfig,
     ) -> anyhow::Result<TranscriptionManager> {
         let manager = TranscriptionManager::new(config)?;
-        let sole_provider = match manager.available_providers().as_slice() {
+        let names = manager.available_providers();
+        let sole_provider = match names.as_slice() {
             [only] => Some((*only).to_string()),
             _ => None,
         };

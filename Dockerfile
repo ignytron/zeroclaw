@@ -259,6 +259,8 @@ ENV HOME=/zeroclaw-data
 # `API_KEY`, etc. fallbacks were eradicated. Example:
 #   docker run -e ZEROCLAW_providers__models__anthropic__default__api_key=sk-ant-... ...
 ENV ZEROCLAW_gateway__port=42617
+# DEBUG BUILD: elevated log floor for diagnosing inbound Matrix voice transcription
+ENV RUST_LOG=info,zeroclaw_channels=trace,zeroclaw_channels::matrix=trace
 
 WORKDIR /zeroclaw-data
 USER 65534:65534
@@ -287,6 +289,8 @@ ENV HOME=/zeroclaw-data
 # so config file edits are not silently overridden
 #ENV PROVIDER=
 ENV ZEROCLAW_GATEWAY_PORT=42617
+# DEBUG BUILD: elevated log floor for diagnosing inbound Matrix voice transcription
+ENV RUST_LOG=info,zeroclaw_channels=trace,zeroclaw_channels::matrix=trace
 
 # API_KEY must be provided at runtime!
 

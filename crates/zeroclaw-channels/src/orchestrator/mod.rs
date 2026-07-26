@@ -9679,6 +9679,12 @@ pub async fn start_channels(
 
     zeroclaw_providers::pricing::spawn_refresher(config_arc.clone());
 
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+        "orchestrator: start_channels entered, model gate passed"
+    );
+
     let enabled_agents: Vec<String> = {
         let mut v: Vec<String> = config
             .agents
@@ -9697,6 +9703,12 @@ pub async fn start_channels(
         Arc::from(observability::create_observer(&config.observability));
     let runtime: Arc<dyn platform::RuntimeAdapter> =
         Arc::from(platform::create_runtime(&config.runtime)?);
+
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+        "orchestrator: observer and runtime adapter ready"
+    );
 
     // i18n is process-global; initialize once before the per-agent loop
     // touches tool descriptions.
@@ -9779,6 +9791,12 @@ pub async fn start_channels(
         let provider_reliability = runtime_defaults.reliability.clone();
         let provider_runtime_options =
             zeroclaw_providers::provider_runtime_options_for_agent(&config, agent_alias);
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"agent": agent_alias, "provider": provider_name})),
+            "orchestrator: constructing model provider"
+        );
         let model_provider: Arc<dyn ModelProvider> = Arc::from(
             create_resilient_model_provider_nonblocking(
                 Arc::new(config.clone()),
@@ -9791,6 +9809,12 @@ pub async fn start_channels(
             .await?,
         );
 
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"agent": agent_alias})),
+            "orchestrator: model provider ready, warming up"
+        );
         if let Err(e) = ProviderDispatch::from_ref(&*model_provider).warmup().await {
             ::zeroclaw_log::record!(
                 WARN,
@@ -9803,6 +9827,12 @@ pub async fn start_channels(
             );
         }
 
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"agent": agent_alias})),
+            "orchestrator: warmup done, initializing memory"
+        );
         let security = Arc::new(SecurityPolicy::for_agent(&config, agent_alias)?);
         let mem: Arc<dyn Memory> = zeroclaw_memory::create_memory_for_agent(
             &config,
@@ -9810,6 +9840,12 @@ pub async fn start_channels(
             provider_api_key.as_deref(),
         )
         .await?;
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"agent": agent_alias})),
+            "orchestrator: memory ready"
+        );
         let (composio_key, composio_entity_id) = if config.composio.enabled {
             (
                 config.composio.api_key.as_deref(),
@@ -10192,6 +10228,11 @@ pub async fn start_channels(
                 );
             }
 
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "orchestrator: collecting configured channels"
+            );
             #[allow(unused_mut)]
             let mut configured_channels: Vec<ConfiguredChannel> = collect_configured_channels(
                 &config_arc,
@@ -10199,6 +10240,14 @@ pub async fn start_channels(
                 &tool_specs,
                 sop_engine.clone(),
                 sop_audit.clone(),
+            );
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "count": configured_channels.len(),
+                    })),
+                "orchestrator: configured channels collected"
             );
 
             #[cfg(feature = "channel-nostr")]
